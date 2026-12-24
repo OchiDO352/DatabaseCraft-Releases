@@ -1,0 +1,116 @@
+name: Publish verified DatabaseCraft installer
+
+on:
+  push:
+    branches: ['delivery/v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'OchiDO352/DatabaseCraft-Releases' && github.event.created && !github.event.deleted
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out the public trust anchor
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Verify the delivery against public main
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_REF_NAME -cnotmatch '\Adelivery/v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}\z') {
+              throw 'Invalid delivery branch name.'
+          }
+          $tag = $env:GITHUB_REF_NAME.Substring('delivery/'.Length)
+          $version = $tag.Substring(1)
+          $setup = "DatabaseCraft-$version-Setup.exe"
+          $expected = @("delivery/$setup", "delivery/$setup.sig", 'delivery/SHA256SUMS.txt', 'delivery/notes.md')
+
+          # Fetch just the public delivery and its parent. Never run a script
+          # or read the signing key from the incoming branch.
+          $main = git rev-parse HEAD
+          $sha = $env:GITHUB_SHA
+          git fetch --quiet --depth=2 --no-tags origin $sha
+          $lineage = git rev-list --parents -n 1 $sha
+          if ($lineage -cne "$sha $main") { throw 'Expected a single delivery commit based on public main.' }
+          if (Test-Path -LiteralPath delivery) { throw 'Unexpected delivery directory on main.' }
+          $changed = @(git diff --name-only --no-renames $main $sha)
+          if ($changed.Count -ne 4 -or (Compare-Object $expected $changed -CaseSensitive)) {
+              throw 'Delivery must add only the installer, signature, checksums and notes.'
+          }
+          $entries = @(git ls-tree -r $sha -- delivery)
+          if ($entries.Count -ne 4 -or ($entries -cnotmatch '^100644 blob [0-9a-f]{40}\t')) {
+              throw 'All delivery entries must be ordinary files.'
+          }
+          git -c core.autocrlf=false restore "--source=$sha" --worktree -- delivery
+          if ([string]::IsNullOrWhiteSpace((Get-Content -LiteralPath delivery/notes.md -Raw))) {
+              throw 'Missing release notes.'
+          }
+          $file = Get-Item -LiteralPath "delivery/$setup"
+          if ($file.VersionInfo.ProductName -cne 'DatabaseCraft' -or $file.VersionInfo.FileVersion -cne "$version.0") {
+              throw 'Installer version does not match the release tag.'
+          }
+          $sig = [IO.File]::ReadAllBytes($file.FullName + '.sig')
+          $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sigHash = (Get-FileHash -LiteralPath "delivery/$setup.sig" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = @(Get-Content -LiteralPath delivery/SHA256SUMS.txt -Encoding ascii)
+          if ($sums.Count -ne 2 -or $sums[0] -cne "$hash  $setup" -or $sums[1] -cne "$sigHash  $setup.sig") {
+              throw 'SHA256SUMS.txt must exactly match the installer and its signature.'
+          }
+          $key = [Security.Cryptography.ECDsa]::Create()
+          try {
+              $key.ImportFromPem((Get-Content -LiteralPath updates.pem -Raw))
+              $format = [Security.Cryptography.DSASignatureFormat]::IeeeP1363FixedFieldConcatenation
+              if ($sig.Length -ne 64 -or $key.ExportParameters($false).Curve.Oid.Value -ne '1.2.840.10045.3.1.7' -or
+                  !$key.VerifyHash([Convert]::FromHexString($hash), $sig, $format)) {
+                  throw 'Installer signature verification failed.'
+              }
+          } finally { $key.Dispose() }
+          "RELEASE_TAG=$tag" | Add-Content -LiteralPath $env:GITHUB_ENV
+
+      - name: Create and publish a new release, then retire the delivery branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:RELEASE_TAG
+          $version = $tag.Substring(1)
+          $setup = "DatabaseCraft-$version-Setup.exe"
+          $repo = "repos/$env:GITHUB_REPOSITORY"
+          $branch = $env:GITHUB_REF_NAME
+          $assets = @($setup, "$setup.sig", 'SHA256SUMS.txt')
+          $paths = foreach ($name in $assets) { "delivery/$name" }
+          $existing = @(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name')
+          if ($existing -contains $tag -or (git ls-remote --refs origin "refs/tags/$tag")) {
+              throw 'A release, draft or tag already exists for this version. No changes made.'
+          }
+          if ((gh api "$repo/git/ref/heads/$branch" --jq '.object.sha') -cne $env:GITHUB_SHA -or
+              (gh api "$repo/git/ref/heads/main" --jq '.object.sha') -cne (git rev-parse HEAD)) {
+              throw 'A release ref changed during verification.'
+          }
+          gh release create $tag --draft --target main --title "DatabaseCraft $version" --notes-file delivery/notes.md @paths
+          $draft = gh release view $tag --json isDraft,tagName,assets | ConvertFrom-Json
+          if (!$draft.isDraft -or $draft.tagName -cne $tag -or $draft.assets.Count -ne 3 -or
+              (Compare-Object $assets $draft.assets.name -CaseSensitive)) {
+              throw 'The draft does not contain exactly the verified release assets.'
+          }
+          gh release edit $tag --draft=false
+          $published = gh release view $tag --json isDraft,tagName | ConvertFrom-Json
+          if ($published.isDraft -or $published.tagName -cne $tag) { throw 'Publication could not be confirmed.' }
+          if ((gh api "$repo/git/ref/heads/$branch" --jq '.object.sha') -cne $env:GITHUB_SHA) {
+              throw 'The release was published but the delivery branch changed. Left it intact.'
+          }
+          gh api --method DELETE "$repo/git/refs/heads/$branch"
